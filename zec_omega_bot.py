@@ -22,7 +22,16 @@ import pandas as pd
 import numpy as np
 import requests
 import joblib
+import logging
 from dotenv import load_dotenv
+
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+
+try:
+    from cross_exchange_guard import CrossExchangeGuard
+    HAS_CROSS_GUARD = True
+except ImportError:
+    HAS_CROSS_GUARD = False
 
 if sys.platform == "win32":
     try:
@@ -167,6 +176,15 @@ class ZecOmegaKrakenBot:
 
         self._load_omega_model()
         self.state = self._load_state()
+
+        self.cross_guard = None
+        if HAS_CROSS_GUARD:
+            try:
+                self.cross_guard = CrossExchangeGuard(symbol="zecusdt", history_window_sec=180)
+                self.cross_guard.start()
+                self.log("🛡️ [INIT] Uruchomiono CrossExchangeGuard (Binance Futures Realtime Telemetry & Liquidation Radar)")
+            except Exception as e:
+                self.log(f"⚠️ [INIT] Błąd startu CrossExchangeGuard: {e}")
 
         if not self.dry_run:
             if not KRAKEN_KEY or not KRAKEN_SECRET:
@@ -713,6 +731,31 @@ class ZecOmegaKrakenBot:
 
         ticker = self.exchange.fetch_ticker(KRAKEN_SYMBOL) if self.exchange else {"last": sig["signal_close"], "bid": sig["signal_close"] - 0.1, "ask": sig["signal_close"] + 0.1}
         curr_price = float(ticker.get("last") or sig["signal_close"])
+
+        # ----------------------------------------------------------------------
+        # TARCZA 1: CROSS-EXCHANGE PRE-ENTRY VALIDATION (BINANCE TELEMETRY)
+        # ----------------------------------------------------------------------
+        if self.cross_guard:
+            allowed, guard_reason, metrics = self.cross_guard.check_entry_permission(side, curr_price)
+            if not allowed:
+                self.log(f"🛑 [CROSS-GUARD BLOCKED] Odrzucono zlecenie {side}: {guard_reason}")
+                bp = metrics.get('binance_price', 0.0)
+                d60 = metrics.get('delta_60s_pct', 0.0)
+                cvd60 = metrics.get('cvd_60s_usd', 0.0)
+                l_liqs = metrics.get('long_liqs_120s_usd', 0.0)
+                s_liqs = metrics.get('short_liqs_120s_usd', 0.0)
+                msg_tg = (
+                    f"🛑 <b>ZEC OMEGA: CROSS-GUARD ZABLOKOWAŁ WEJŚCIE!</b>\n\n"
+                    f"Kierunek: <code>{side}</code>\n"
+                    f"Powód: <i>{guard_reason}</i>\n"
+                    f"Binance Price: <code>${bp:.2f}</code> (Δ60s: <code>{d60:+.2f}%</code>)\n"
+                    f"CVD 60s: <code>${cvd60:,.0f} USD</code>\n"
+                    f"Likwidacje 120s: L=<code>${l_liqs:,.0f}</code> / S=<code>${s_liqs:,.0f}</code>"
+                )
+                self.send_telegram(msg_tg, parse_mode="HTML")
+                return
+            else:
+                self.log(f"✅ [CROSS-GUARD APPROVED] {guard_reason}")
         best_bid = float(ticker.get("bid") or curr_price)
         best_ask = float(ticker.get("ask") or curr_price)
 
@@ -1048,6 +1091,68 @@ class ZecOmegaKrakenBot:
                 pos["max_mae"] = round(cur_adv, 5)
                 state_changed = True
 
+            # ------------------------------------------------------------------
+            # TARCZA 2: CROSS-EXCHANGE EARLY DUMP / SQUEEZE EXIT (BINANCE RADAR)
+            # ------------------------------------------------------------------
+            if self.cross_guard:
+                should_exit, em_reason = self.cross_guard.check_emergency_exit(side, ep)
+                if should_exit:
+                    self.log(f"🚨 [CROSS-GUARD EMERGENCY EXIT] {em_reason}")
+                    try:
+                        em_order = self.exchange.create_order(
+                            KRAKEN_SYMBOL, "market", exit_side, qty,
+                            params={"reduceOnly": True}
+                        )
+                        self.log(f"  -> Złożono awaryjne rynkowe zlecenie wyjścia: ID={em_order.get('id')}")
+
+                        if tp_id and (tp_id in open_order_ids):
+                            try: self.exchange.cancel_order(tp_id, KRAKEN_SYMBOL)
+                            except Exception: pass
+                        if sl_id and (sl_id in open_order_ids):
+                            try: self.exchange.cancel_order(sl_id, KRAKEN_SYMBOL)
+                            except Exception: pass
+
+                        state_changed = True
+                        net_ret = ((curr_price - ep) / ep if side == "LONG" else (ep - curr_price) / ep) - 0.0007
+                        pnl_usd = round(margin * lev * net_ret, 2)
+                        win = 1 if pnl_usd > 0 else 0
+
+                        old_eq = float(self.state.get("equity", 500.0))
+                        new_eq = round(max(10.0, old_eq + pnl_usd), 2)
+                        self.state["equity"] = new_eq
+                        if new_eq > float(self.state.get("peak_equity", 500.0)):
+                            self.state["peak_equity"] = new_eq
+
+                        self.state["total_trades"] = int(self.state.get("total_trades", 0)) + 1
+                        if win == 1:
+                            self.state["wins"] = int(self.state.get("wins", 0)) + 1
+                        else:
+                            self.state["losses"] = int(self.state.get("losses", 0)) + 1
+                        self.state["win_rate"] = round((self.state["wins"] / self.state["total_trades"]) * 100.0, 2)
+
+                        closed_rec = {
+                            "id": pos["id"],
+                            "side": side,
+                            "win": win,
+                            "pnl_usd": pnl_usd,
+                            "reason": f"CROSS-GUARD EARLY EXIT: {em_reason}",
+                            "closed_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                            "equity_after": new_eq
+                        }
+                        self.state.setdefault("history", []).append(closed_rec)
+
+                        em_tg = (
+                            f"🚨 <b>ZEC OMEGA: AWARYJNA EWAKUACJA Z POZYCJI!</b>\n\n"
+                            f"Powód: <i>{em_reason}</i>\n"
+                            f"Kierunek: <code>{side}</code> @ ${ep:.2f} -> Zamknięto @ ~${curr_price:.2f}\n"
+                            f"PnL: <b>${pnl_usd:+.2f} USD</b>\n"
+                            f"Saldo: <b>${new_eq:.2f} USD</b>"
+                        )
+                        self.send_telegram(em_tg, parse_mode="HTML")
+                        continue
+                    except Exception as em_e:
+                        self.log(f"Błąd awaryjnego zamykania pozycji: {em_e}")
+
             # 1. Sprawdzenie aktywacji PROFIT-LOCK (+0.92% / +0.94%) po osiągnięciu progu +1.02%
             if not pos.get("profit_locked", False):
                 hit_base_tp = (curr_price >= base_tp_p) if side == "LONG" else (curr_price <= base_tp_p)
@@ -1279,6 +1384,13 @@ class ZecOmegaKrakenBot:
 
             wake_str = datetime.now(timezone.utc).strftime("%H:%M:%S.%f")[:-3]
             self.log(f"⏰ [CANDLE CLOSE 15m] {wake_str} UTC — ewaluacja silnika ZEC OMEGA v5.5 (Osobowość Wolumenowa)...")
+            if self.cross_guard:
+                m = self.cross_guard.get_metrics()
+                self.log(
+                    f"📡 [BINANCE TELEMETRY] Cena=${m.get('binance_price', 0):.2f} | "
+                    f"Δ60s={m.get('delta_60s_pct', 0):+.2f}% | CVD60s=${m.get('cvd_60s_usd', 0):,.0f} | "
+                    f"Orderbook Imb={m.get('book_imbalance', 0):+.2f} | Status={'ONLINE ✅' if m.get('healthy') else 'SYNCING ⏳'}"
+                )
             try:
                 self.run_cycle()
             except Exception as e:
