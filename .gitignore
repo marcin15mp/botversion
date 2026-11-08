@@ -1,0 +1,5 @@
+__pycache__/
+*.log
+*.json
+.env
+zec_omega_live_state.json
